@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Editor / IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Cache / tooling
+.pytest_cache/
+.mypy_cache/
+
+# Logs
+*.log
+
+# Archivos auxiliares locales para pruebas del proyecto
+/board.py
+/player.py
+/random_player.py
+/run_match.py
+/benchmark.py
+
