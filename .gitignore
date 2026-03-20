@@ -1,3 +1,13 @@
+# Ignore all files and directories in root
+/*
+# Un-ignore the directory we want to keep
+!/Jean_Manuel_Martinez_Pardo/
+# Un-ignore the .gitignore itself
+!/.gitignore
+
+# Explicitly ignore solution_2.py in the allowed directory
+/Jean_Manuel_Martinez_Pardo/solution_2.py
+
 # Python
 __pycache__/
 *.py[cod]
@@ -21,11 +31,3 @@ Thumbs.db
 
 # Logs
 *.log
-
-# Archivos auxiliares locales para pruebas del proyecto
-/board.py
-/player.py
-/random_player.py
-/run_match.py
-/benchmark.py
-
