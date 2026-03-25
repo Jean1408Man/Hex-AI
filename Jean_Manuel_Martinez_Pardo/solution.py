@@ -57,7 +57,9 @@ class SmartPlayer(Player):
         if total == 0 and board.board[center[0]][center[1]] == 0:
             return center
 
-        if total <= 2:
+        # Apertura mas flexible: solo forzamos una segunda jugada central si el
+        # tablero sigue muy vacio. Luego dejamos competir a las heuristicas.
+        if total == 1:
             options = [
                 (nr, nc)
                 for nr, nc in self.get_neighbors(center[0], center[1], size)
@@ -101,6 +103,8 @@ class SmartPlayer(Player):
                 axis = c if player_id == 1 else r
                 min_axis = axis
                 max_axis = axis
+                min_other = r if player_id == 1 else c
+                max_other = min_other
                 count = 0
                 touches_start = False
                 touches_end = False
@@ -110,8 +114,11 @@ class SmartPlayer(Player):
                     count += 1
 
                     axis = cc if player_id == 1 else cr
+                    other = cr if player_id == 1 else cc
                     min_axis = min(min_axis, axis)
                     max_axis = max(max_axis, axis)
+                    min_other = min(min_other, other)
+                    max_other = max(max_other, other)
 
                     if player_id == 1:
                         touches_start |= cc == 0
@@ -130,6 +137,8 @@ class SmartPlayer(Player):
                     "count": count,
                     "min_axis": min_axis,
                     "max_axis": max_axis,
+                    "min_other": min_other,
+                    "max_other": max_other,
                     "touches_start": touches_start,
                     "touches_end": touches_end,
                 }
@@ -264,9 +273,10 @@ class SmartPlayer(Player):
 
     def x_hinge_move_bonus(self, board, move):
         """
-        Bonus para X si ocupa una bisagra que frena una cadena de O.
-        Se modela solo con pesos: cuanto mas peligrosa es la estructura de O,
-        mas atractiva se vuelve esa casilla en el ordenamiento de jugadas.
+        Bonus al ordenar jugadas de X que ocupan una casilla bisagra util
+        contra patrones verticales de O.
+
+        Ahora distingue mejor entre bisagra normal y bisagra urgente.
         """
         if self.player_id != 1:
             return 0.0
@@ -275,56 +285,93 @@ class SmartPlayer(Player):
         if board.board[r][c] != 0:
             return 0.0
 
-        score = 0.0
+        total = self.stone_count(board)
+        bonus = 0.0
+
         for pattern in self.classify_o_hinge_patterns(board):
-            if pattern["hinge"] != (r, c):
+            hr, hc = pattern["hinge"]
+            if (hr, hc) != (r, c):
                 continue
 
-            local = 1.65 * pattern["severity"]
+            local = 1.75 * pattern["severity"]
             if pattern["touches_start"]:
-                local += 30.0
+                local += 36.0
             if pattern["touches_end"]:
-                local += 9.0
+                local += 14.0
             if pattern["count"] >= 3:
-                local += 13.0
-            local += 0.9 * pattern["parent"][0]
+                local += 18.0
+            if pattern["count"] >= 5:
+                local += 12.0
 
-            total = self.stone_count(board)
-            if total <= 8:
-                local += 10.0
-            elif total <= 14:
-                local += 5.0
-            score += local
+            local += 1.3 * pattern["parent"][0]
 
-        return score
+            urgent = 0.0
+            child_a, child_b = pattern["children"]
+            a_r, a_c = child_a
+            b_r, b_c = child_b
+
+            if board.board[a_r][a_c] == 2 or board.board[b_r][b_c] == 2:
+                urgent += 40.0
+            elif board.board[a_r][a_c] == 0 and board.board[b_r][b_c] == 0:
+                urgent += 10.0
+
+            if pattern["touches_start"] and pattern["parent"][0] >= board.size - 5:
+                urgent += 18.0
+
+            span = pattern.get("span", 0)
+            if span >= 3:
+                urgent += 14.0
+            if span >= 5:
+                urgent += 10.0
+
+            if total <= 10:
+                urgent += 10.0
+            elif total <= 16:
+                urgent += 6.0
+
+            local += urgent
+            bonus = max(bonus, local)
+
+        return bonus
 
     def x_hinge_block_score(self, board):
         """
         Valora posiciones donde X ya ocupa una bisagra importante contra O.
-        Este rasgo entra en la evaluacion global, sin forzar jugadas urgentes.
+        Da mas credito a bloqueos ya consolidados sobre patrones peligrosos.
         """
         if self.player_id != 1:
             return 0.0
 
-        score = 0.0
+        total = 0.0
         for pattern in self.classify_o_hinge_patterns(board):
             hr, hc = pattern["hinge"]
             if board.board[hr][hc] != 1:
                 continue
 
-            local = 0.95 * pattern["severity"]
+            local = 1.10 * pattern["severity"]
             if pattern["touches_start"]:
-                local += 10.0
+                local += 14.0
             if pattern["touches_end"]:
-                local += 4.0
-            score += local
+                local += 7.0
+            if pattern["count"] >= 3:
+                local += 7.0
+            if pattern["count"] >= 5:
+                local += 6.0
 
-        return score
+            span = pattern.get("span", 0)
+            if span >= 3:
+                local += 6.0
+            if span >= 5:
+                local += 5.0
+
+            total += local
+
+        return total
 
     def classify_o_hinge_patterns(self, board):
         """
-        Detecta bisagras relevantes para frenar la expansión vertical de O.
-        Devuelve una lista de patrones con severidad táctica.
+        Detecta bisagras relevantes para frenar la expansion vertical de O.
+        Devuelve una lista de patrones con severidad tactica.
         """
         size = board.size
         opp_labels, opp_info = self.component_data(board, 2)
@@ -354,10 +401,10 @@ class SmartPlayer(Player):
 
                 label = opp_labels.get((pr, pc))
                 info = opp_info.get(label, {}) if label is not None else {}
-                touches_start = bool(info.get('touches_start', False))
-                touches_end = bool(info.get('touches_end', False))
-                span = info.get('max_axis', pr) - info.get('min_axis', pr) if info else 0
-                count = info.get('count', 1) if info else 1
+                touches_start = bool(info.get("touches_start", False))
+                touches_end = bool(info.get("touches_end", False))
+                span = info.get("max_axis", pr) - info.get("min_axis", pr) if info else 0
+                count = info.get("count", 1) if info else 1
 
                 severity = 0.0
                 severity += 8.0 * count
@@ -376,17 +423,20 @@ class SmartPlayer(Player):
                 elif a_val == 2 and b_val == 2:
                     severity += 18.0
 
-                patterns.append({
-                    'parent': (pr, pc),
-                    'hinge': (hr, hc),
-                    'children': ((a_r, a_c), (b_r, b_c)),
-                    'severity': severity,
-                    'touches_start': touches_start,
-                    'touches_end': touches_end,
-                    'count': count,
-                })
+                patterns.append(
+                    {
+                        "parent": (pr, pc),
+                        "hinge": (hr, hc),
+                        "children": ((a_r, a_c), (b_r, b_c)),
+                        "severity": severity,
+                        "touches_start": touches_start,
+                        "touches_end": touches_end,
+                        "count": count,
+                        "span": span,
+                    }
+                )
 
-        patterns.sort(key=lambda item: item['severity'], reverse=True)
+        patterns.sort(key=lambda item: item["severity"], reverse=True)
         return patterns
 
     def connection_cost(self, board, player_id):
@@ -465,6 +515,144 @@ class SmartPlayer(Player):
             return min(dist[r][size - 1] for r in range(size))
         return min(dist[size - 1][c] for c in range(size))
 
+    def component_strength(self, comp, size):
+        span = comp["max_axis"] - comp["min_axis"]
+        start_gap = comp["min_axis"]
+        end_gap = (size - 1) - comp["max_axis"]
+        strength = 2.8 * comp["count"] + 4.2 * span - 2.0 * start_gap - 2.0 * end_gap
+        if comp["touches_start"]:
+            strength += 8.0
+        if comp["touches_end"]:
+            strength += 8.0
+        return strength
+
+    def strategic_cell_bonus(self, board, move, player_id, own_labels=None, own_info=None, opp_labels=None, opp_info=None):
+        """
+        Heuristica nueva: detecta casillas clave que
+        - unen dos componentes propias,
+        - conectan con bordes objetivo,
+        - o interrumpen una componente rival fuerte aunque sea una sola.
+        """
+        r, c = move
+        if board.board[r][c] != 0:
+            return -10**9
+
+        size = board.size
+        opp = self.opponent(player_id)
+
+        if own_labels is None or own_info is None:
+            own_labels, own_info = self.component_data(board, player_id)
+        if opp_labels is None or opp_info is None:
+            opp_labels, opp_info = self.component_data(board, opp)
+
+        own_touched = set()
+        opp_touched = set()
+        own_neighbors = 0
+        opp_neighbors = 0
+        own_empty_neighbors = 0
+        opp_empty_neighbors = 0
+
+        for nr, nc in self.get_neighbors(r, c, size):
+            value = board.board[nr][nc]
+            if value == player_id:
+                own_neighbors += 1
+                own_touched.add(own_labels[(nr, nc)])
+            elif value == opp:
+                opp_neighbors += 1
+                opp_touched.add(opp_labels[(nr, nc)])
+            else:
+                own_empty_neighbors += 1
+                opp_empty_neighbors += 1
+
+        score = 0.0
+
+        # 1) Conectar componentes propias distintas.
+        if len(own_touched) >= 2:
+            score += 26.0 * (len(own_touched) - 1)
+            touched_start = False
+            touched_end = False
+            merged_strength = 0.0
+            for label in own_touched:
+                comp = own_info[label]
+                touched_start |= comp["touches_start"]
+                touched_end |= comp["touches_end"]
+                merged_strength += self.component_strength(comp, size)
+
+            if player_id == 1:
+                touched_start |= c == 0
+                touched_end |= c == size - 1
+            else:
+                touched_start |= r == 0
+                touched_end |= r == size - 1
+
+            score += 0.35 * merged_strength
+            if touched_start and touched_end:
+                score += 48.0
+            elif touched_start or touched_end:
+                score += 14.0
+        elif len(own_touched) == 1:
+            comp = own_info[next(iter(own_touched))]
+            axis = c if player_id == 1 else r
+            start_gap_before = comp["min_axis"]
+            end_gap_before = (size - 1) - comp["max_axis"]
+            start_gap_after = min(start_gap_before, axis)
+            end_gap_after = min(end_gap_before, (size - 1) - axis)
+            gap_gain = (start_gap_before + end_gap_before) - (start_gap_after + end_gap_after)
+            score += 4.4 * gap_gain
+            if (player_id == 1 and (c == 0 or c == size - 1)) or (player_id == 2 and (r == 0 or r == size - 1)):
+                score += 10.0
+
+        # 2) Casillas de corte/intercepcion contra el rival.
+        if len(opp_touched) >= 2:
+            score += 22.0 * (len(opp_touched) - 1)
+            pressure = 0.0
+            touches_start = False
+            touches_end = False
+            for label in opp_touched:
+                comp = opp_info[label]
+                pressure += self.component_strength(comp, size)
+                touches_start |= comp["touches_start"]
+                touches_end |= comp["touches_end"]
+            score += 0.30 * pressure
+            if touches_start and touches_end:
+                score += 30.0
+            elif touches_start or touches_end:
+                score += 12.0
+        elif len(opp_touched) == 1:
+            label = next(iter(opp_touched))
+            comp = opp_info[label]
+            span = comp["max_axis"] - comp["min_axis"]
+            local_block = 0.0
+            local_block += 4.8 * comp["count"]
+            local_block += 4.0 * span
+            if comp["touches_start"]:
+                local_block += 12.0
+            if comp["touches_end"]:
+                local_block += 12.0
+
+            # Bonus si la casilla cae dentro o muy cerca de la proyeccion del rival.
+            axis = c if opp == 1 else r
+            if comp["min_axis"] - 1 <= axis <= comp["max_axis"] + 1:
+                local_block += 12.0
+            if opp == 1:
+                if c <= comp["min_axis"] or c >= comp["max_axis"]:
+                    local_block += 4.0
+            else:
+                if r <= comp["min_axis"] or r >= comp["max_axis"]:
+                    local_block += 4.0
+
+            score += local_block
+
+        score += 3.0 * own_neighbors
+        score += 5.2 * opp_neighbors
+
+        if own_neighbors == 0 and opp_neighbors == 0:
+            score -= 18.0
+        elif own_neighbors == 0 and opp_neighbors <= 1:
+            score -= 7.0
+
+        return score
+
     def evaluate(self, board):
         me = self.player_id
         opp = self.opponent(me)
@@ -497,7 +685,7 @@ class SmartPlayer(Player):
         score += 16.0 * (my_frontier - opp_frontier)
         score += 20.0 * (opp_frag - my_frag)
         score += 8.0 * (my_bridge - opp_bridge)
-        score += 34.0 * x_hinge
+        score += 42.0 * x_hinge
         return score
 
     def quick_move_score(
@@ -511,6 +699,10 @@ class SmartPlayer(Player):
         base_opp_best=None,
         base_player_frontier=None,
         base_opp_frontier=None,
+        own_labels=None,
+        own_info=None,
+        opp_labels=None,
+        opp_info=None,
     ):
         opp = self.opponent(player_id)
 
@@ -531,8 +723,10 @@ class SmartPlayer(Player):
         r, c = move
         center = (size - 1) / 2.0
 
-        own_labels, own_info = self.component_data(board, player_id)
-        opp_labels, _ = self.component_data(board, opp)
+        if own_labels is None or own_info is None:
+            own_labels, own_info = self.component_data(board, player_id)
+        if opp_labels is None or opp_info is None:
+            opp_labels, opp_info = self.component_data(board, opp)
 
         own_touched = set()
         opp_touched = set()
@@ -566,97 +760,147 @@ class SmartPlayer(Player):
         opp_frontier_loss = base_opp_frontier - new_opp_frontier
 
         score = 0.0
-        score += 115.0 * my_improvement      # antes 130
-        score += 95.0 * opp_damage           # antes 78
-        score += 26.0 * my_best_gain         # antes 30
-        score += 28.0 * opp_best_loss        # antes 18
-        score += 16.0 * my_frontier_gain
-        score += 8.0 * opp_frontier_loss
+        score += 116.0 * my_improvement
+        score += 97.0 * opp_damage
+        score += 28.0 * my_best_gain
+        score += 29.0 * opp_best_loss
+        score += 14.0 * my_frontier_gain
+        score += 13.0 * opp_frontier_loss
+
+        score += self.strategic_cell_bonus(
+            board,
+            move,
+            player_id,
+            own_labels,
+            own_info,
+            opp_labels,
+            opp_info,
+        )
 
         if len(own_touched) >= 2:
-            score += 34.0 * (len(own_touched) - 1)
-
-            touched_start = False
-            touched_end = False
-            for label in own_touched:
-                touched_start |= own_info[label]["touches_start"]
-                touched_end |= own_info[label]["touches_end"]
-
-            if player_id == 1:
-                touched_start |= c == 0
-                touched_end |= c == size - 1
-            else:
-                touched_start |= r == 0
-                touched_end |= r == size - 1
-
-            if touched_start and touched_end:
-                score += 36.0
+            score += 30.0 * (len(own_touched) - 1)
 
         if len(opp_touched) >= 2:
-            score += 20.0 * (len(opp_touched) - 1)
+            score += 24.0 * (len(opp_touched) - 1)
 
-        score += 3.0 * own_neighbors
-        score += 4.5 * opp_neighbors
-
-        if own_neighbors == 0 and opp_neighbors == 0:
-            score -= 22.0
+        score += 2.8 * own_neighbors
+        score += 5.5 * opp_neighbors
 
         if (
-            my_improvement < 0.28
-            and my_best_gain < 0.40
-            and my_frontier_gain < 0.25
-            and opp_damage < 0.18
+            my_improvement < 0.22
+            and my_best_gain < 0.30
+            and my_frontier_gain < 0.20
+            and opp_damage < 0.16
+            and opp_best_loss < 0.20
+            and len(own_touched) == 0
+            and len(opp_touched) == 0
         ):
-            score -= 20.0
+            score -= 26.0
 
         if player_id == 1:
-            score -= 0.18 * abs(r - center)
+            score -= 0.14 * abs(r - center)
             score += self.x_hinge_move_bonus(board, move)
         else:
-            score -= 0.18 * abs(c - center)
+            score -= 0.14 * abs(c - center)
 
         return score
 
     def candidate_moves(self, board, player_id):
+        """
+        Genera jugadas candidatas relevantes.
+        Amplia un poco la vecindad tactica, anade casillas estrategicas,
+        y fuerza algunas bisagras criticas dentro del conjunto final.
+        """
         size = board.size
-        total = self.stone_count(board)
-        center = (size // 2, size // 2)
-
-        if total == 0:
-            return [center]
-
-        candidates = set()
+        occupied = []
+        empties = 0
 
         for r in range(size):
             for c in range(size):
                 if board.board[r][c] == 0:
-                    continue
+                    empties += 1
+                else:
+                    occupied.append((r, c))
 
-                for nr, nc in self.get_neighbors(r, c, size):
-                    if board.board[nr][nc] == 0:
-                        candidates.add((nr, nc))
+        if empties == size * size:
+            center = (size // 2, size // 2)
+            return [center]
 
-                    for nnr, nnc in self.get_neighbors(nr, nc, size):
-                        if board.board[nnr][nnc] == 0:
-                            candidates.add((nnr, nnc))
+        candidates = set()
+        empty_cells = []
+        for r in range(size):
+            for c in range(size):
+                if board.board[r][c] == 0:
+                    empty_cells.append((r, c))
 
-        if total <= 4:
-            if board.board[center[0]][center[1]] == 0:
-                candidates.add(center)
-            for nr, nc in self.get_neighbors(center[0], center[1], size):
+        own_labels, own_info = self.component_data(board, player_id)
+        opp = self.opponent(player_id)
+        opp_labels, opp_info = self.component_data(board, opp)
+
+        for r, c in occupied:
+            for nr, nc in self.get_neighbors(r, c, size):
                 if board.board[nr][nc] == 0:
                     candidates.add((nr, nc))
+                    for nr2, nc2 in self.get_neighbors(nr, nc, size):
+                        if board.board[nr2][nc2] == 0:
+                            candidates.add((nr2, nc2))
 
+        center = (size // 2, size // 2)
+        cr, cc = center
+        center_ring = [
+            center,
+            (max(0, cr - 1), cc),
+            (min(size - 1, cr + 1), cc),
+            (cr, max(0, cc - 1)),
+            (cr, min(size - 1, cc + 1)),
+            (max(0, cr - 1), min(size - 1, cc + 1)),
+            (min(size - 1, cr + 1), max(0, cc - 1)),
+        ]
+        for mv in center_ring:
+            r, c = mv
+            if board.board[r][c] == 0:
+                candidates.add(mv)
+
+        scored_global = []
+        for mv in empty_cells:
+            s = self.strategic_cell_bonus(
+                board,
+                mv,
+                player_id,
+                own_labels,
+                own_info,
+                opp_labels,
+                opp_info,
+            )
+            if s > 0:
+                scored_global.append((s, mv))
+
+        scored_global.sort(reverse=True)
+        for _, mv in scored_global[:10]:
+            candidates.add(mv)
+
+        forced_hinges = []
         if player_id == 1:
-            for pattern in self.classify_o_hinge_patterns(board):
-                hr, hc = pattern['hinge']
+            hinge_patterns = self.classify_o_hinge_patterns(board)
+            hinge_patterns = sorted(
+                hinge_patterns,
+                key=lambda p: (
+                    p["severity"]
+                    + (30.0 if p["touches_start"] else 0.0)
+                    + (12.0 if p["touches_end"] else 0.0)
+                    + (10.0 if p["count"] >= 3 else 0.0)
+                ),
+                reverse=True,
+            )
+            for pattern in hinge_patterns[:4]:
+                hr, hc = pattern["hinge"]
                 if board.board[hr][hc] == 0:
+                    forced_hinges.append((hr, hc))
                     candidates.add((hr, hc))
 
         if not candidates:
-            return self.legal_moves(board)
+            candidates = set(empty_cells)
 
-        opp = self.opponent(player_id)
         base_player_cost = self.connection_cost(board, player_id)
         base_opp_cost = self.connection_cost(board, opp)
         base_player_best = self.best_path_component_score(board, player_id)
@@ -664,8 +908,8 @@ class SmartPlayer(Player):
         base_player_frontier = self.full_frontier_score(board, player_id)
         base_opp_frontier = self.full_frontier_score(board, opp)
 
-        ordered = list(candidates)
-        ordered.sort(
+        ordered = sorted(
+            candidates,
             key=lambda mv: self.quick_move_score(
                 board,
                 mv,
@@ -676,21 +920,39 @@ class SmartPlayer(Player):
                 base_opp_best,
                 base_player_frontier,
                 base_opp_frontier,
+                own_labels,
+                own_info,
+                opp_labels,
+                opp_info,
             ),
             reverse=True,
         )
 
-        empties = size * size - total
-        if empties > 50:
-            limit = 16
+        if empties > 70:
+            limit = 22
+        elif empties > 50:
+            limit = 20
         elif empties > 30:
-            limit = 14
-        elif empties > 14:
-            limit = 12
+            limit = 18
+        elif empties > 16:
+            limit = 16
         else:
-            limit = 10
+            limit = 14
 
-        return ordered[:limit] if len(ordered) > limit else ordered
+        result = []
+        seen = set()
+        for mv in forced_hinges:
+            if mv not in seen:
+                result.append(mv)
+                seen.add(mv)
+
+        for mv in ordered:
+            if mv not in seen:
+                result.append(mv)
+                seen.add(mv)
+
+        return result[:limit]
+
 
     def minimax(self, board, depth, alpha, beta, current_player, start_time, time_limit):
         if time.time() - start_time >= time_limit:
